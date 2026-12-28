@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import torch
 import torch.distributed as dist
+from utils.shot_conditioning import history_frame_counts
 from model.base import FrameConcatCausalModel
 
 from einops import rearrange
@@ -82,23 +83,13 @@ class CausalInferenceArPipeline(FrameConcatCausalModel):
         for latent_gen_iter in range(len(shot_flags_unique_gt)):
             print(f"shot {latent_gen_iter} begin")
             shot_flags = torch.tensor(shot_flags_output).to(torch.int32) 
-            shot_flags_unique = torch.unique(shot_flags)
 
             if self.dynamic_sample_frames:
-                if latent_gen_iter > 0:
-                    shot_number = shot_flags_unique.shape[0]  # except the noise latent 
-                    base_count = self.max_context_frames // shot_number
-                    remainder = self.max_context_frames % shot_number
-                    counts = [base_count] * shot_number
-                    for i in range(1, remainder + 1):
-                        counts[-i] += 1
-                elif latent_gen_iter == 0:
-                    shot_number = 1
-                    base_count = self.max_context_frames // shot_number
-                    remainder = self.max_context_frames % shot_number
-                    counts = [base_count] * shot_number
-                    for i in range(1, remainder + 1):
-                        counts[-i] += 1
+                # The first shot uses a full bank of zero placeholders, not real history.
+                counts = (
+                    [self.max_context_frames] if latent_gen_iter == 0
+                    else history_frame_counts(self.max_context_frames, latent_gen_iter)
+                )
 
             condition_indices = []
             shot_flags_for_rope = []

@@ -4,6 +4,7 @@ import gc
 import logging
 import random
 
+from utils.shot_conditioning import history_frame_counts, training_conditioning
 from utils.dataset import MultiShots_FrameConcat_Dataset, cycle
 from utils.distributed import fsdp_wrap, launch_distributed_job
 from utils.misc import (
@@ -542,11 +543,7 @@ class Trainer:
 
         if self.dynamic_sample_frames:
             shot_number = shot_flags_unique.shape[0] - 1  # except the noise latent 
-            base_count = self.max_context_frames // shot_number
-            remainder = self.max_context_frames % shot_number
-            counts = [base_count] * shot_number
-            for i in range(1, remainder + 1):
-                counts[-i] += 1
+            counts = history_frame_counts(self.max_context_frames, shot_number)
 
         condition_indices = []
         shot_flags_for_rope = []
@@ -560,10 +557,11 @@ class Trainer:
                     sampled_steps = torch.linspace(start_idx, end_idx, steps=counts[shot_index])
                     sampled_indices = sampled_steps.round().long().tolist()
                     condition_indices += sampled_indices
-                    shot_flags_for_rope += [shot_index] * len(sampled_indices)
+                    shot_flags_for_rope += [shot_flag.item()] * len(sampled_indices)
                 else:
                     condition_indices.append(min(indices[0]).item())
                     condition_indices.append(max(indices[0]).item())
+                    shot_flags_for_rope += [shot_flag.item()] * 2
             else:
                 latent_indices = indices
         condition_indices = torch.tensor(condition_indices, dtype=torch.int32, device=video_data.device)
@@ -590,9 +588,9 @@ class Trainer:
         with torch.no_grad():
             condition_latents = self.model.vae.encode_to_latent(condition_frames)  # [f, 1, c, h, w]
             import random
-            if random.random() < 0.1:  # [TODO]
+            drop_history = random.random() < 0.1
+            if drop_history:
                 condition_latents = torch.zeros_like(condition_latents)
-                shot_flags_for_rope = [0] * len(shot_flags_for_rope)  # [Note: Added 2026-01-09] Also set flag as zero
             condition_latents = rearrange(condition_latents, 'f 1 c h w -> 1 f c h w')
             video_latents = self.model.vae.encode_to_latent(video_data)  # [1, f, c, h, w]
             ####Hard code
@@ -601,20 +599,21 @@ class Trainer:
 
         if self.dmd_debug:
             condition_latents = torch.zeros([condition_latents.shape[0], 0, condition_latents.shape[-3], condition_latents.shape[-2], condition_latents.shape[-1]]).to(video_latents.dtype).to(video_latents.device)
+            shot_flags_for_rope = []
+            drop_history = True
 
-        if self.multi_caption:
-            caption_s = []
-            for i in range(len(shots_captions[0][0])):
-                caption = global_captions[0][0] + shots_captions[0][0][i][0]
-                caption_s.append(caption)
-        else:
-            caption = global_captions[0][0] + shots_captions[0][0][-1][0]
-
-        shot_flags_for_rope += [shot_flags_for_rope[-1]+1] * video_latents.shape[1]
+        prompts, shot_flags_for_rope = training_conditioning(
+            global_captions[0][0],
+            [shot[0] for shot in shots_captions[0][0]],
+            target_shot=shot_flags_unique[-1].item(),
+            history_flags=shot_flags_for_rope,
+            target_frames=video_latents.shape[1],
+            multi_caption=self.multi_caption,
+            drop_history=drop_history,
+        )
 
         # Step 2: Extract the conditional infos
         with torch.no_grad():
-            prompts = caption_s if self.multi_caption else [caption]
             conditional_dict = self.model.text_encoder(
                 text_prompts=prompts)
 

@@ -9,7 +9,8 @@ distribution_loss: t2v_flow_loss
 # if need dynamic sample + change rope
 dynamic_sample_frames: True
 change_rope: True
-max_context_frames: 6 
+max_context_frames: 6
+multi_caption: True
 
 seed: 0
 generator_fsdp_wrap_strategy: size

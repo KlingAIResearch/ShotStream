@@ -4,6 +4,7 @@ import gc
 import logging
 import random
 
+from utils.shot_conditioning import history_frame_counts, training_conditioning
 from utils.dataset import MultiShots_FrameConcat_Dataset, cycle
 from utils.distributed import fsdp_wrap, launch_distributed_job
 from utils.misc import (
@@ -543,25 +544,13 @@ class Trainer:
         output_images_list = kwargs['output_images_list']
 
         shot_flags = torch.tensor(shot_flags_output).to(torch.int32) 
-        shot_flags_unique = torch.unique(shot_flags)
 
         if self.dynamic_sample_frames:
-            if latent_gen_iter > 0:
-                shot_number = shot_flags_unique.shape[0]  # except the noise latent 
-                base_count = self.max_context_frames // shot_number
-                remainder = self.max_context_frames % shot_number
-                counts = [base_count] * shot_number
-                for i in range(1, remainder + 1):
-                    counts[-i] += 1
-            elif latent_gen_iter == 0:
-                shot_number = 1
-                base_count = self.max_context_frames // shot_number
-                remainder = self.max_context_frames % shot_number
-                counts = [base_count] * shot_number
-                for i in range(1, remainder + 1):
-                    counts[-i] += 1
-
-        # print(f"[DEBUG] Gen iter {latent_gen_iter}, counts is {counts}")
+            # The first shot uses a full bank of zero placeholders, not real history.
+            counts = (
+                [self.max_context_frames] if latent_gen_iter == 0
+                else history_frame_counts(self.max_context_frames, latent_gen_iter)
+            )
 
         condition_indices = []
         shot_flags_for_rope = []
@@ -576,7 +565,6 @@ class Trainer:
         else:
             for shot_index, shot_flag in enumerate(shot_flags_unique_gt):
                 indices = torch.where(shot_flags==shot_flag)
-                # if shot_flag != max(shot_flags_unique):
                 if shot_flag < latent_gen_iter:
                     if self.dynamic_sample_frames:  # for dynamic sample frames
                         start_idx = min(indices[0]).item()
@@ -584,10 +572,11 @@ class Trainer:
                         sampled_steps = torch.linspace(start_idx, end_idx, steps=counts[shot_index])
                         sampled_indices = sampled_steps.round().long().tolist()
                         condition_indices += sampled_indices
-                        shot_flags_for_rope += [shot_index] * len(sampled_indices)
+                        shot_flags_for_rope += [shot_flag.item()] * len(sampled_indices)
                     else:
                         condition_indices.append(min(indices[0]).item())
                         condition_indices.append(max(indices[0]).item())
+                        shot_flags_for_rope += [shot_flag.item()] * 2
                 elif shot_flag == latent_gen_iter:
                     indices = torch.where(shot_flags_gt[0] == shot_flag)
                     latent_indices = indices
@@ -597,7 +586,6 @@ class Trainer:
             if self.real_fake_use_gt_context:
                 for shot_index, shot_flag in enumerate(shot_flags_unique_gt):
                     indices = torch.where(shot_flags_gt[0][0]==shot_flag)
-                    # if shot_flag != max(shot_flags_unique):
                     if shot_flag < latent_gen_iter:
                         if self.dynamic_sample_frames:  # for dynamic sample frames
                             start_idx = min(indices[0]).item()
@@ -659,11 +647,11 @@ class Trainer:
                     condition_latents_gt = torch.zeros_like(condition_latents_gt).to(device).to(dtype)
 
             import random
-            if random.random() < 0.1:  # [TODO]
+            drop_history = random.random() < 0.1
+            if drop_history:
                 condition_latents = torch.zeros_like(condition_latents)
                 if self.real_fake_use_gt_context:
                     condition_latents_gt = torch.zeros_like(condition_latents_gt)
-                shot_flags_for_rope = [0] * len(shot_flags_for_rope)  # [Note] Also set flag as zero
             condition_latents = rearrange(condition_latents, 'f 1 c h w -> 1 f c h w')
             if self.real_fake_use_gt_context:
                 condition_latents_gt = rearrange(condition_latents_gt, 'f 1 c h w -> 1 f c h w')
@@ -675,20 +663,21 @@ class Trainer:
 
         if self.dmd_debug:
             condition_latents = torch.zeros([condition_latents.shape[0], 0, condition_latents.shape[-3], condition_latents.shape[-2], condition_latents.shape[-1]]).to(video_latents.dtype).to(video_latents.device)
+            shot_flags_for_rope = []
+            drop_history = True
 
-        if self.multi_caption:
-            caption_s = []
-            for i in range(len(shots_captions[0][0])):
-                caption = global_captions[0][0] + shots_captions[0][0][i][0]
-                caption_s.append(caption)
-        else:
-            caption = global_captions[0][0] + shots_captions[0][0][-1][0]
-
-        shot_flags_for_rope += [shot_flags_for_rope[-1]+1] * video_latents.shape[1]
+        prompts, shot_flags_for_rope = training_conditioning(
+            global_captions[0][0],
+            [shot[0] for shot in shots_captions[0][0]],
+            target_shot=latent_gen_iter,
+            history_flags=shot_flags_for_rope,
+            target_frames=video_latents.shape[1],
+            multi_caption=self.multi_caption,
+            drop_history=drop_history,
+        )
 
         # Step 2: Extract the conditional infos
         with torch.no_grad():
-            prompts = caption_s if self.multi_caption else [caption]
             conditional_dict = self.model.text_encoder(
                 text_prompts=prompts)
 

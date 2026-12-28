@@ -24,6 +24,7 @@ from utils.wan_wrapper import WanDiffusionWrapper, WanTextEncoder, WanVAEWrapper
 from utils.scheduler import FlowMatchScheduler
 
 from einops import rearrange
+from utils.shot_conditioning import history_frame_counts
 from utils.dataset import MultiShots_FrameConcat_Dataset
 from torch.utils.data import DataLoader, SequentialSampler
 from torch.utils.data.distributed import DistributedSampler
@@ -169,11 +170,7 @@ class WanT2V:
         shot_flags_unique = torch.unique(shot_flags)
         if self.dynamic_sample_frames:
             shot_number = shot_flags_unique.shape[0] - 1  # except the noise latent 
-            base_count = self.max_context_frames // shot_number
-            remainder = self.max_context_frames % shot_number
-            counts = [base_count] * shot_number
-            for i in range(1, remainder + 1):
-                counts[-i] += 1
+            counts = history_frame_counts(self.max_context_frames, shot_number)
             
         condition_indices = []
         shot_flags_for_rope = []
